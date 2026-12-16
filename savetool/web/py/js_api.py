@@ -329,6 +329,76 @@ def set_value(bit: int, path_json: str, type_name: str, raw_value: str) -> str:
     return tree_node(bit, path_json)
 
 
+def _clone(value: Any, memo: dict[int, Any]) -> Any:
+    """Deep-copies a value from the object graph, sharing schema/context.
+
+    Objects are identity-keyed when serialised, so each copy must be a
+    distinct Obj; `memo` preserves sharing/cycles inside the copied subtree.
+    """
+    if id(value) in memo:
+        return memo[id(value)]
+    if isinstance(value, Obj):
+        new = Obj(value.schema, value.context)
+        memo[id(value)] = new
+        new.fields = {k: _clone(v, memo) for k, v in value.fields.items()}
+        return new
+    if isinstance(value, list):
+        new_list: list = []
+        memo[id(value)] = new_list
+        new_list.extend(_clone(v, memo) for v in value)
+        return new_list
+    if isinstance(value, dict):
+        new_dict: dict = {}
+        memo[id(value)] = new_dict
+        for k, v in value.items():
+            new_dict[k] = _clone(v, memo)
+        return new_dict
+    return value
+
+
+def _mark_dirty(bit: int) -> None:
+    hxs = _state["hxs"][bit]
+    hxs.object_parse_error = None
+    hxs.raw_object_data = None
+
+
+def _target_list(bit: int, path: list):
+    if not path:
+        raise ValueError("The root list cannot be modified.")
+    _, _, value, _, _ = _walk(bit, path)
+    if not isinstance(value, list):
+        raise ValueError("This node is not a list.")
+    return value
+
+
+def list_duplicate(bit: int, path_json: str, index: int) -> str:
+    """Inserts a copy of list[index] right after it. Returns the new index."""
+    lst = _target_list(bit, json.loads(path_json))
+    if not 0 <= index < len(lst):
+        raise ValueError("Index out of range.")
+    lst.insert(index + 1, _clone(lst[index], {}))
+    _mark_dirty(bit)
+    return json.dumps(index + 1)
+
+
+def list_append(bit: int, path_json: str) -> str:
+    """Appends a copy of the last element. Returns the new index."""
+    lst = _target_list(bit, json.loads(path_json))
+    if not lst:
+        raise ValueError("Cannot add to an empty list: there is no element to copy.")
+    lst.append(_clone(lst[-1], {}))
+    _mark_dirty(bit)
+    return json.dumps(len(lst) - 1)
+
+
+def list_remove(bit: int, path_json: str, index: int) -> None:
+    lst = _target_list(bit, json.loads(path_json))
+    if not 0 <= index < len(lst):
+        raise ValueError("Index out of range.")
+    del lst[index]
+    _mark_dirty(bit)
+
+
 def schemas_text(bit: int) -> str:
     hxs = _state["hxs"][bit]
     return hxs.pprint_classdefs() + "\n\n" + hxs.pprint_schemas()

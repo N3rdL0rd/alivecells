@@ -544,6 +544,40 @@ function renderNodeDetail(container, bit, path, info) {
     });
   }
 
+  if (info.kind === "list" && path.length > 0) {
+    const addBtn = document.createElement("button");
+    addBtn.textContent = "Add element (copy of last)";
+    addBtn.style.marginTop = "12px";
+    addBtn.addEventListener("click", () => {
+      listEdit(bit, () => state.api.list_append(bit, JSON.stringify(path)), path, "Element added.");
+    });
+    container.appendChild(addBtn);
+  }
+
+  if (path.length > 1 && typeof path[path.length - 1] === "number") {
+    const parent = path.slice(0, -1);
+    const idx = path[path.length - 1];
+    const parentNode = treeNodes.get(`${bit}:${JSON.stringify(parent)}`);
+    if (parentNode && $(".node-kind", parentNode).textContent === "list") {
+      const dupBtn = document.createElement("button");
+      dupBtn.textContent = "Duplicate element";
+      dupBtn.style.marginTop = "12px";
+      dupBtn.addEventListener("click", () => {
+        listEdit(bit, () => state.api.list_duplicate(bit, JSON.stringify(parent), idx), parent, "Element duplicated.");
+      });
+      container.appendChild(dupBtn);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.textContent = "Remove element";
+      rmBtn.style.marginTop = "12px";
+      rmBtn.style.marginLeft = "8px";
+      rmBtn.addEventListener("click", () => {
+        listEdit(bit, () => state.api.list_remove(bit, JSON.stringify(parent), idx), parent, "Element removed.");
+      });
+      container.appendChild(rmBtn);
+    }
+  }
+
   if (info.kind !== "None" && info.kind !== "bool" && info.kind !== "int" && info.kind !== "float" && info.kind !== "str") {
     const schemasBtn = document.createElement("button");
     schemasBtn.textContent = "Show schemas";
@@ -558,6 +592,34 @@ function renderNodeDetail(container, bit, path, info) {
     });
     container.appendChild(schemasBtn);
   }
+}
+
+// Runs a list mutation, then reloads the list's children and re-selects it.
+async function listEdit(bit, mutate, listPath, okMessage) {
+  try {
+    mutate();
+  } catch (err) {
+    setStatus(`List error: ${err.message || err}`, "error");
+    return;
+  }
+  // Child paths shift after insert/remove: drop stale nodes under the list.
+  const prefix = `${bit}:${JSON.stringify(listPath).slice(0, -1)}`;
+  const isRoot = listPath.length === 0;
+  for (const key of [...treeNodes.keys()]) {
+    if (!isRoot && key.startsWith(prefix + ",")) treeNodes.delete(key);
+  }
+  const listNode = treeNodes.get(`${bit}:${JSON.stringify(listPath)}`);
+  if (!listNode) return;
+  const li = listNode.closest("li");
+  const toggle = $(".tree-toggle", listNode);
+  if (toggle.textContent !== "▼") {
+    toggle.textContent = "▼";
+  }
+  await loadChildren(bit, listPath, li, 0, true);
+  const info = JSON.parse(state.api.tree_node(bit, JSON.stringify(listPath)));
+  $(".node-summary", listNode).textContent = info.summary;
+  await selectNode(listNode, bit, listPath);
+  setStatus(okMessage, "ok");
 }
 
 async function refreshTreeLabels(bit, path) {
