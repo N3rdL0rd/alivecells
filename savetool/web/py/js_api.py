@@ -323,31 +323,58 @@ def set_value(bit: int, path_json: str, type_name: str, raw_value: str) -> str:
     return tree_node(bit, path_json)
 
 
-def _clone(value: Any, memo: dict[int, Any]) -> Any:
-    """Deep-copies a value from the object graph, sharing schema/context.
+def _reachable_around(bit: int, element: Any) -> set[int]:
+    """ids of every container reachable from the chunk's roots without going through `element`."""
+    seen: set[int] = set()
+    stack: list[Any] = _roots(bit)
+    while stack:
+        value = stack.pop()
+        if value is element or id(value) in seen or not isinstance(value, (Obj, dict, list)):
+            continue
+        seen.add(id(value))
+        if isinstance(value, Obj):
+            stack.extend(value.fields.values())
+        elif isinstance(value, dict):
+            stack.extend(value.values())
+        else:
+            stack.extend(value)
+    return seen
+
+
+def _clone(value: Any, shared: set[int], memo: dict[int, Any]) -> Any:
+    """Copies a value from the object graph, sharing schema/context.
 
     Objects are identity-keyed when serialised, so each copy must be a
     distinct Obj; `memo` preserves sharing/cycles inside the copied subtree.
+    Anything in `shared` is referenced, not copied: following it would clone
+    the level, the hero and so on along with the element that points at them.
     """
+    if id(value) in shared:
+        return value
     if id(value) in memo:
         return memo[id(value)]
     if isinstance(value, Obj):
         new = Obj(value.schema, value.context)
         memo[id(value)] = new
-        new.fields = {k: _clone(v, memo) for k, v in value.fields.items()}
+        new.fields = {k: _clone(v, shared, memo) for k, v in value.fields.items()}
         return new
     if isinstance(value, list):
         new_list: list = []
         memo[id(value)] = new_list
-        new_list.extend(_clone(v, memo) for v in value)
+        new_list.extend(_clone(v, shared, memo) for v in value)
         return new_list
     if isinstance(value, dict):
         new_dict: dict = {}
         memo[id(value)] = new_dict
         for k, v in value.items():
-            new_dict[k] = _clone(v, memo)
+            new_dict[k] = _clone(v, shared, memo)
         return new_dict
     return value
+
+
+def _duplicate(bit: int, element: Any) -> Any:
+    """A copy of a list element and of whatever is referenced only through it."""
+    return _clone(element, _reachable_around(bit, element), {})
 
 
 def _target_list(bit: int, path: list):
@@ -364,7 +391,7 @@ def list_duplicate(bit: int, path_json: str, index: int) -> str:
     lst = _target_list(bit, json.loads(path_json))
     if not 0 <= index < len(lst):
         raise ValueError("Index out of range.")
-    lst.insert(index + 1, _clone(lst[index], {}))
+    lst.insert(index + 1, _duplicate(bit, lst[index]))
     return json.dumps(index + 1)
 
 
@@ -373,7 +400,7 @@ def list_append(bit: int, path_json: str) -> str:
     lst = _target_list(bit, json.loads(path_json))
     if not lst:
         raise ValueError("Cannot add to an empty list: there is no element to copy.")
-    lst.append(_clone(lst[-1], {}))
+    lst.append(_duplicate(bit, lst[-1]))
     return json.dumps(len(lst) - 1)
 
 
