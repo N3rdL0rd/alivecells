@@ -859,6 +859,9 @@ class Schema(Serialisable):
         self.field_names = []
         self.field_types = []
         self.classdef = None
+        # Field index -> type to decode and encode the value with, where the
+        # header's type is incomplete. Never written: `field_types` is.
+        self.shimmed_types: Dict[int, PropType] = {}
 
     def deserialise(self, f: BinaryIO | BytesIO) -> "Schema":
         self.uid.deserialise(f)
@@ -938,6 +941,8 @@ class Obj:
         self.schema = schema
         self.context = context
         self.fields: Dict[str, Any] = {}
+        # hxbit `__uid` as read from the file; None for objects created since.
+        self.uid: int | None = None
 
     def deserialise(self, f: BinaryIO | BytesIO) -> "Obj":
         """Populates the object's fields by reading from the stream according to its schema."""
@@ -948,7 +953,7 @@ class Obj:
             f"Class {self.schema.classdef.name.value if self.schema.classdef else 'Unknown'}"
         )
         for i, field_name in enumerate(self.schema.field_names):
-            field_type = self.schema.field_types[i]
+            field_type = self.schema.shimmed_types.get(i, self.schema.field_types[i])
             assert field_name.value is not None
             self.context._push_read_context(field_name.value)
             try:
@@ -958,15 +963,17 @@ class Obj:
                 self.context._pop_read_context()
         return self
     
-    def serialise(self) -> None:
-        """Writes the object's fields to the context's buffer according to its schema."""
+    def serialise(self, writer: "HXSFile") -> None:
+        """Writes the object's fields to `writer`'s buffer according to its schema."""
         if not self.schema:
             return
 
-        for field_name, field_type in zip(self.schema.field_names, self.schema.field_types):
+        for i, field_name in enumerate(self.schema.field_names):
+            field_type = self.schema.shimmed_types.get(i, self.schema.field_types[i])
             assert field_name.value is not None
             value = self.fields.get(field_name.value)
-            self.context._write_value(field_type, value)
+            # `writer` rather than `self.context`: the object may come from another file.
+            writer._write_value(field_type, value)
 
     def __repr__(self) -> str:
         # Deliberately shallow: the object graph is densely cross-linked, so
@@ -1069,6 +1076,7 @@ class HXSFile(Serialisable):
         # Serialization state
         self.buffer = BytesIO()
         self.written_objects: Dict[int, int] = {} # Python object id -> written UID
+        self.written_uids: Set[int] = set()
         self.next_uid = 1
 
     def deserialise(self, f: BinaryIO | BytesIO) -> "HXSFile":
@@ -1214,8 +1222,8 @@ class HXSFile(Serialisable):
 
     def _apply_type_shims(self, shims: Dict[str, Any]) -> None:
         """
-        Patches the parsed schemas with externally provided type definitions (shims)
-        to fill in gaps where the original schema is incomplete.
+        Overlays externally provided type definitions (shims) on the parsed
+        schemas to fill in gaps where the original schema is incomplete.
         """
         for schema in self.schemas:
             if not schema.classdef or not schema.classdef.name.value:
@@ -1250,13 +1258,7 @@ class HXSFile(Serialisable):
                     has_untyped_fields = any(f.type is None for f in obj_def.fields)
 
                     if has_untyped_fields:
-                        # This schema is a candidate for patching.
-                        # Replace the entire PropType with a new one generated from the shim.
-                        shim_data = shims[shim_key]
-                        new_prop_type = self._create_proptype_from_shim(shim_data)
-                        
-                        # Replace the old, incomplete PropType with the new one
-                        schema.field_types[i] = new_prop_type
+                        schema.shimmed_types[i] = self._create_proptype_from_shim(shims[shim_key])
 
     def _is_field_nullable(self, prop_type: PropType | None) -> bool:
         """Determines if a field type is nullable according to hxbit rules."""
@@ -1358,7 +1360,7 @@ class HXSFile(Serialisable):
             schema = self._get_schema_by_name(defn.name.value)
             return self._read_ref(f, schema)
         if kind == PropTypeDesc.Kind.PSerInterface:
-            return self._read_ref(f, None)
+            return self._read_ref(f, None, interface=True)
         if kind == PropTypeDesc.Kind.PEnum and isinstance(defn, NameDef):
             constructor = f.read(1)[0]
             if constructor == 0:
@@ -1428,7 +1430,9 @@ class HXSFile(Serialisable):
         while True:
             uid_val = VarInt().deserialise(f).value
             if uid_val == 0:
-                break
+                # Re-encoding only writes the roots it holds, so skipping a null
+                # one would drop it (and anything after it) from the file.
+                raise ValueError(f"Null root reference at offset 0x{f.tell() - 1:x}.")
             start = f.tell()
 
             def attempt(schema: "Schema") -> "Obj":
@@ -1438,6 +1442,7 @@ class HXSFile(Serialisable):
                 self.unresolved_clids = []
                 resolved = self._resolve_runtime_schema(f, schema)
                 obj = Obj(resolved, self)
+                obj.uid = uid_val
                 self.objects[uid_val] = obj
                 obj.deserialise(f)
                 return obj
@@ -1480,12 +1485,13 @@ class HXSFile(Serialisable):
         self.roots = roots
         return roots[0] if roots else None
 
-    def _read_ref(self, f: BinaryIO | BytesIO, schema: "Schema | None") -> "Obj | None":
+    def _read_ref(self, f: BinaryIO | BytesIO, schema: "Schema | None", interface: bool = False) -> "Obj | None":
         uid_val = VarInt().deserialise(f).value
         if uid_val == 0: return None
         if uid_val in self.objects: return self.objects[uid_val]
-        schema = self._resolve_runtime_schema(f, schema)
+        schema = self._resolve_runtime_schema(f, schema, interface)
         obj = Obj(schema, self)
+        obj.uid = uid_val
         self.objects[uid_val] = obj
         obj.deserialise(f)
         return obj
@@ -1500,7 +1506,10 @@ class HXSFile(Serialisable):
         elif kind == PropTypeDesc.Kind.PFloat:
             self.buffer.write(struct.pack("<f", value))
         elif kind == PropTypeDesc.Kind.PBool:
-            self.buffer.write(bytes([1 if value else 0]))
+            # Truthiness would turn "false" into true and a missing value into false.
+            if not isinstance(value, int) or value not in (0, 1):
+                raise ValueError(f"Not a boolean: {value!r}")
+            self.buffer.write(bytes([value]))
         elif kind == PropTypeDesc.Kind.PInt64:
             self.buffer.write(struct.pack("<q", value))
         elif kind == PropTypeDesc.Kind.PString:
@@ -1515,6 +1524,9 @@ class HXSFile(Serialisable):
         elif kind in [PropTypeDesc.Kind.PArray, PropTypeDesc.Kind.PVector] and isinstance(defn, TypeDef):
             if value is None:
                 self.buffer.write(VarInt(0).serialise())
+            elif not isinstance(value, list):
+                # A str or dict would otherwise be written as its characters or keys.
+                raise ValueError(f"Not an array: {value!r}")
             else:
                 self.buffer.write(VarInt(len(value) + 1).serialise())
                 for item in value:
@@ -1533,7 +1545,7 @@ class HXSFile(Serialisable):
             self._write_ref(value, self._get_schema_by_name(defn.name.value))
 
         elif kind == PropTypeDesc.Kind.PSerInterface:
-            self._write_ref(value, None)
+            self._write_ref(value, None, interface=True)
 
         elif kind == PropTypeDesc.Kind.PObj and isinstance(defn, ObjDef):
             if value is None:
@@ -1564,23 +1576,9 @@ class HXSFile(Serialisable):
                         else: # The untyped string hack
                             self.buffer.write(String(field_value).serialise())
 
-        elif kind == PropTypeDesc.Kind.PEnum:
-            if value is None:
-                self.buffer.write(b'\x00')
-            elif isinstance(value, dict) and "__enum__" in value:
-                self.buffer.write(bytes([value["constructor"] + 1]))
-                ctors = self.enum_shims.get(value["__enum__"]) or []
-                ctor = ctors[value["constructor"]]
-                for arg_shim, arg_value in zip(ctor["args"], value["args"]):
-                    self._write_value(self._create_proptype_from_shim(arg_shim), arg_value)
-            elif isinstance(value, str) and value.endswith(')'):
-                # "Enum<Name>(123)" — stored index is constructor + 1
-                num_str = value.split('(')[-1][:-1]
-                self.buffer.write(bytes([int(num_str) + 1]))
-            else: # Fallback for unknown enum format
-                print("WARNING: enum fallback format")
-                self.buffer.write(VarInt(0).serialise())
-                
+        elif kind == PropTypeDesc.Kind.PEnum and isinstance(defn, NameDef):
+            self._write_enum(defn.name.value, value)
+
         elif kind == PropTypeDesc.Kind.PNull and isinstance(defn, TypeDef):
             if value is None:
                 self.buffer.write(b'\x00')
@@ -1588,15 +1586,49 @@ class HXSFile(Serialisable):
                 self.buffer.write(b'\x01')
                 self._write_value(defn.type, value)
 
+        elif kind in [PropTypeDesc.Kind.PAlias, PropTypeDesc.Kind.PAliasCDB, PropTypeDesc.Kind.PNoSave] and isinstance(defn, TypeDef):
+            self._write_value(defn.type, value)
+
         else:
             raise NotImplementedError(f"Serialization for {kind.name} is not implemented.")
 
-    def _write_ref(self, obj: Obj | None, declared_schema: "Schema | None" = None) -> None:
+    def _write_enum(self, enum_name: str | None, value: Any) -> None:
+        """Writes an enum value in either form `_read_value` produces."""
+        if value is None:
+            self.buffer.write(b"\x00")
+            return
+        ctors = (self.enum_shims.get(enum_name) if enum_name else None) or []
+        if isinstance(value, dict) and value.get("__enum__") == enum_name:
+            index = value["constructor"]
+            if not (
+                0 <= index < len(ctors)
+                and ctors[index]["name"] == value["name"]
+                and len(ctors[index]["args"]) == len(value["args"])
+            ):
+                raise ValueError(f"Not a constructor of enum {enum_name}: {value!r}")
+            self.buffer.write(bytes([index + 1]))
+            for arg_shim, arg_value in zip(ctors[index]["args"], value["args"]):
+                self._write_value(self._create_proptype_from_shim(arg_shim), arg_value)
+            return
+        prefix = f"Enum<{enum_name}>("
+        if isinstance(value, str) and value.startswith(prefix) and value.endswith(")"):
+            index = int(value[len(prefix):-1])
+            # Constructors past the end of the shim are accepted: a newer game
+            # version may have added them, and they are read back as-is.
+            if index < 0 or (index < len(ctors) and ctors[index]["args"]):
+                raise ValueError(f"Enum {enum_name} constructor {index} cannot be written without its arguments.")
+            self.buffer.write(bytes([index + 1]))
+            return
+        raise ValueError(f"Not a value of enum {enum_name}: {value!r}")
+
+    def _write_ref(self, obj: Obj | None, declared_schema: "Schema | None" = None, interface: bool = False) -> None:
         """Writes an object reference.
         """
         if obj is None:
             self.buffer.write(VarInt(0).serialise())
             return
+        if not isinstance(obj, Obj):
+            raise ValueError(f"Not an object: {obj!r}")
 
         obj_id = id(obj)
         if obj_id in self.written_objects:
@@ -1604,35 +1636,60 @@ class HXSFile(Serialisable):
             self.buffer.write(VarInt(uid).serialise())
             return
 
-        new_uid = self.next_uid
-        self.next_uid += 1
+        # The body is laid out by the object's own schema but read back through
+        # this file's header, so the two must describe the same class.
+        classdef = obj.schema.classdef
+        if classdef is None:
+            raise ValueError("Cannot write an object of an unknown class.")
+        ours = self._get_schema_by_name(classdef.name.value)
+        if ours is None or ours.classdef is None or ours.classdef.crc32.value != classdef.crc32.value:
+            raise ValueError(f"Class {classdef.name.value} is missing from this file or has a different schema here.")
+        # A field of a final class stores no class id: it is always read as that class.
+        if declared_schema is not None and declared_schema.clid.value != 0 and ours is not declared_schema:
+            expected = declared_schema.classdef.name.value if declared_schema.classdef else "another class"
+            raise ValueError(f"Cannot store a {classdef.name.value} in a field of {expected}.")
 
-        self.written_objects[obj_id] = new_uid
-        self.buffer.write(VarInt(new_uid).serialise())
+        # A UID is the object's identity across the whole save, not just this
+        # payload: Dead Cells merges objects loaded from several chunks into one
+        # reference table keyed by UID, so renumbering makes unrelated objects
+        # alias each other. Only new, copied or foreign objects get a fresh one.
+        uid = obj.uid if obj.context is self else None
+        if uid is None or uid in self.written_uids:
+            uid = self.next_uid
+            self.next_uid += 1
+
+        self.written_objects[obj_id] = uid
+        self.written_uids.add(uid)
+        self.buffer.write(VarInt(uid).serialise())
 
         if declared_schema is None or declared_schema.clid.value == 0:
-            class_name = (
-                obj.schema.classdef.name.value
-                if obj.schema and obj.schema.classdef
-                else None
-            )
-            if class_name is None:
-                raise ValueError(
-                    "Cannot write a polymorphic reference to an object with no class name."
-                )
-            self.buffer.write(struct.pack(">H", self.clid_hash(class_name)))
+            class_id = ours.classdef.clid.value if interface else self.clid_hash(classdef.name.value)
+            self.buffer.write(struct.pack(">H", class_id))
 
-        obj.serialise()
+        obj.serialise(self)
+
+    def _first_new_uid(self) -> int:
+        """First UID to hand out to objects that were not read from this file."""
+        # A UID is (SEQ << 24) | counter. SEQ keeps independent allocators apart
+        # and Dead Cells only ever allocates with SEQ 0. Each kind of payload
+        # (identified by its root classes) gets its own non-zero SEQ, so objects
+        # added to one chunk of a save cannot collide with any other chunk's.
+        roots = self.roots or ([self.obj] if self.obj else [])
+        kind = "+".join(str(root.schema.classdef.name.value) for root in roots if root.schema.classdef)
+        base = (1 + hxbit_hash(kind) % 127) << 24
+        return 1 + max((uid for uid in self.objects if base < uid < base + (1 << 24)), default=base)
 
     def serialise(self) -> bytes:
         # Re-initialize serialization state
         self.buffer = BytesIO()
         self.written_objects = {}
-        self.next_uid = 1
+        self.written_uids = set()
+        self.next_uid = self._first_new_uid()
 
         # Write the object data first to a temporary buffer, unless we had to
         # preserve an opaque payload because typed deserialization failed.
-        if self.raw_object_data is not None:
+        if self.object_parse_error is not None:
+            assert self.raw_object_data is not None
             object_data = self.raw_object_data
         else:
             for root in (self.roots or ([self.obj] if self.obj else [])):
@@ -1738,8 +1795,15 @@ class HXSFile(Serialisable):
     # hxbit's runtime class id: a hash of the class name. Runtime refs to
     # polymorphic classes store this hash, NOT the 2-byte value in the
     # ClassDef header (which is the class's index in the game's
-    # hxbit.Serializer.CLASSES list).
+    # hxbit.Serializer.CLASSES list). Refs through an interface-typed field are
+    # the exception: they store that index (`Serializer.addAnyRef`).
     clid_hash = staticmethod(hxbit_hash)
+
+    def _get_schema_by_class_index(self, index: int) -> "Schema":
+        for class_def, schema in zip(self.classdefs, self.schemas):
+            if class_def.clid.value == index:
+                return schema
+        raise ValueError(f"Schema with class index '{index}' not found.")
 
     def _get_schema_by_clid(self, clid: int) -> "Schema":
         for i, class_def in enumerate(self.classdefs):
@@ -1749,14 +1813,15 @@ class HXSFile(Serialisable):
         raise ValueError(f"Schema with CLID '{clid}' not found.")
 
     def _resolve_runtime_schema(
-        self, f: BinaryIO | BytesIO, declared_schema: "Schema | None"
+        self, f: BinaryIO | BytesIO, declared_schema: "Schema | None", interface: bool = False
     ) -> "Schema":
         if declared_schema is not None and declared_schema.clid.value != 0:
             return declared_schema
 
         runtime_clid = CLID().deserialise(f)
+        lookup = self._get_schema_by_class_index if interface else self._get_schema_by_clid
         try:
-            return self._get_schema_by_clid(runtime_clid.value)
+            return lookup(runtime_clid.value)
         except ValueError as e:
             self._record_unresolved_clid(runtime_clid.value, declared_schema, f)
             declared_name = None

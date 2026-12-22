@@ -320,12 +320,6 @@ def set_value(bit: int, path_json: str, type_name: str, raw_value: str) -> str:
     new_value = _parse_scalar(type_name, raw_value)
     container[key] = new_value
 
-    hxs = _state["hxs"][bit]
-    # Force serialise() to re-encode from the typed object graph instead of
-    # falling back to the preserved raw payload.
-    hxs.object_parse_error = None
-    hxs.raw_object_data = None
-
     return tree_node(bit, path_json)
 
 
@@ -356,12 +350,6 @@ def _clone(value: Any, memo: dict[int, Any]) -> Any:
     return value
 
 
-def _mark_dirty(bit: int) -> None:
-    hxs = _state["hxs"][bit]
-    hxs.object_parse_error = None
-    hxs.raw_object_data = None
-
-
 def _target_list(bit: int, path: list):
     if not path:
         raise ValueError("The root list cannot be modified.")
@@ -377,7 +365,6 @@ def list_duplicate(bit: int, path_json: str, index: int) -> str:
     if not 0 <= index < len(lst):
         raise ValueError("Index out of range.")
     lst.insert(index + 1, _clone(lst[index], {}))
-    _mark_dirty(bit)
     return json.dumps(index + 1)
 
 
@@ -387,7 +374,6 @@ def list_append(bit: int, path_json: str) -> str:
     if not lst:
         raise ValueError("Cannot add to an empty list: there is no element to copy.")
     lst.append(_clone(lst[-1], {}))
-    _mark_dirty(bit)
     return json.dumps(len(lst) - 1)
 
 
@@ -396,7 +382,6 @@ def list_remove(bit: int, path_json: str, index: int) -> None:
     if not 0 <= index < len(lst):
         raise ValueError("Index out of range.")
     del lst[index]
-    _mark_dirty(bit)
 
 
 def schemas_text(bit: int) -> str:
