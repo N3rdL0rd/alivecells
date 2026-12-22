@@ -2,30 +2,46 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>savetool :)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>alivecells savetool</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
-  <h1>savetool dot html</h1>
-  <div class="toolbar">
-    <label class="file-button">
-      Open save file
-      <input type="file" id="file-input" disabled>
-    </label>
-    <button id="save-btn" disabled>Download edited save</button>
-  </div>
+  <button id="menu" aria-expanded="false" aria-controls="nav" hidden>Menu</button>
+  <h1>savetool</h1>
+  <label class="file-button">Open save file<input type="file" id="file-input" accept=".dat" disabled></label>
+  <span id="file-name" class="muted"></span>
 </header>
 
-<main id="app" hidden>
-  <nav class="tabs" id="tabs"></nav>
-  <section class="tab-content" id="tab-content"></section>
-</main>
+<div class="layout">
+  <nav id="nav" hidden></nav>
+  <main>
+    <div id="screen">
+      <h2>Dead Cells save editor</h2>
+      <p>Open or drop a save file (<code>user_0.dat</code>). Files are not uploaded.</p>
+    </div>
+    <div id="advanced" hidden>
+      <h2>Advanced</h2>
+      <div id="advanced-content"></div>
+    </div>
+  </main>
+</div>
 
-<footer id="status-bar">Ready</footer>
+<footer>
+  <span id="status" role="status">Loading</span>
+  <button id="review" class="primary" disabled>Review changes</button>
+</footer>
+<dialog id="review-dialog"></dialog>
+<dialog id="editor"></dialog>
 
 <script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
-<script src="app.js"></script>
+<script src="picker.js"></script>
+<script src="core.js"></script>
+<script src="screens.js"></script>
+<script src="loadout.js"></script>
+<script src="changes.js"></script>
+<script src="advanced.js"></script>
+<script src="main.js"></script>
 </body>
 </html>

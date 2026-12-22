@@ -37,7 +37,10 @@ def parse_save_bytes(save_data: bytes):
     )
     if magic != MAGIC_NUMBER:
         raise ValueError(f"Bad magic number {magic:#010x} (expected {MAGIC_NUMBER:#010x}).")
-    payload = zlib.decompress(save_data[HEADER_SIZE:])
+    try:
+        payload = zlib.decompress(save_data[HEADER_SIZE:])
+    except zlib.error as error:
+        raise ValueError("The save data is damaged and cannot be decompressed.") from error
     reader = io.BytesIO(payload)
     chunks = {}
     for bit in range(32):

@@ -8,6 +8,9 @@ dependencies = [
     "toml",
 ]
 
+[project.optional-dependencies]
+gamedata = ["pillow"]
+
 [project.scripts]
 savetool = "savetool:main"
 
@@ -21,7 +24,5 @@ py-modules = ["savetool"]
 [tool.uv]
 package = true
 
-# hxbit is not on PyPI yet; resolve it from the local checkout for now.
-# Delete this section once it is published.
 [tool.uv.sources]
 hxbit = { path = "../../hxbit.py", editable = true }

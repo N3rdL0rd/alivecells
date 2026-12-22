@@ -1,9 +1,11 @@
 import datetime
+import functools
 import json
-import reprlib
 import struct
 from typing import Any
 
+import browse
+import model
 from hxbit.core import HXSFile, Obj
 from core import (
     DLC_MAP,
@@ -15,100 +17,54 @@ from core import (
     verify_save_checksum_bytes,
 )
 
-_TREE_PAGE_SIZE = 500
-
-_state: dict[str, Any] = {
-    "raw": None,
-    "header": None,
-    "chunks": {},
-    "hxs": {},
-    "dlc_unknown_bits": {},
-    "header_edit": None,
-}
+_catalog: dict[str, Any] = {}
+# Other saves picked for merging, restoring a run or converting, by purpose.
+_others: dict[str, bytes] = {}
 
 
-def _value_kind(value: Any) -> str:
-    if isinstance(value, Obj):
-        return value.schema.classdef.name.value if value.schema.classdef else "Obj"
-    if isinstance(value, dict):
-        return "dict"
-    if isinstance(value, list):
-        return "list"
-    if value is None:
-        return "None"
-    return type(value).__name__
+def _blank_state(raw: bytes) -> dict[str, Any]:
+    header, chunks = parse_save_bytes(raw)
+    return {
+        "raw": raw,
+        "header": header,
+        "chunks": chunks,
+        "hxs": {},
+        "errors": {},
+        "dlc_unknown_bits": {},
+        "header_edit": None,
+        # Advanced edits as (function, arguments, description), replayed onto a fresh parse to write or undo.
+        "history": [],
+        # What a value held before the first edit, by (id of its container, key).
+        "originals": {},
+        # Shortest paths per chunk, rebuilt after elements are added or removed.
+        "paths": {},
+    }
 
 
-def _value_summary(value: Any) -> str:
-    if isinstance(value, Obj):
-        return f"{_value_kind(value)} ({len(value.fields)} fields)"
-    if isinstance(value, dict):
-        return f"{len(value)} entries"
-    if isinstance(value, list):
-        return f"{len(value)} items"
-    if isinstance(value, bytes):
-        return f"{len(value)} bytes"
-    if isinstance(value, str):
-        return value if len(value) <= 200 else value[:200] + "…"
-    if value is None:
-        return "None"
-    return str(value)
+_state: dict[str, Any] = {}
 
 
-def _is_expandable(value: Any) -> bool:
-    if isinstance(value, Obj):
-        return bool(value.fields)
-    if isinstance(value, (dict, list)):
-        return bool(value)
-    return False
+def _open(raw: bytes) -> dict[str, Any]:
+    state = _blank_state(raw)
+    for bit, chunk in state["chunks"].items():
+        if bit in HXBIT_CHUNK_BITS:
+            try:
+                state["hxs"][bit] = HXSFile.from_bytes(chunk, shims="deadcells")
+            except Exception as e:
+                state["errors"][bit] = str(e)
+        elif bit == 8:
+            known = sum(1 << b for b in DLC_MAP)
+            state["dlc_unknown_bits"][bit] = struct.unpack("<I", chunk)[0] & ~known
+    return state
 
 
-def _iter_children(value: Any) -> list[tuple[str, Any, Any]]:
-    """Yields (label, path_element, child) for one level of `value`."""
-    if isinstance(value, Obj):
-        return [(key, key, child) for key, child in value.fields.items()]
-    if isinstance(value, dict):
-        return [(repr(key), i, child) for i, (key, child) in enumerate(value.items())]
-    if isinstance(value, list):
-        return [(f"[{i}]", i, child) for i, child in enumerate(value)]
-    return []
-
-
-def _format_scalar(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return "None"
-    return str(value)
-
-
-def _scalar_type_name(value: Any) -> str:
-    if value is None:
-        return "None"
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, int):
-        return "int"
-    if isinstance(value, float):
-        return "float"
-    return "str"
-
-
-def _parse_scalar(type_name: str, raw: str) -> Any:
-    if type_name == "None":
-        return None
-    if type_name == "bool":
-        lowered = raw.strip().lower()
-        if lowered in {"1", "true", "yes", "on"}:
-            return True
-        if lowered in {"0", "false", "no", "off"}:
-            return False
-        raise ValueError("Boolean values must be true/false, yes/no, on/off, or 1/0.")
-    if type_name == "int":
-        return int(raw, 0)
-    if type_name == "float":
-        return float(raw)
-    return raw
+def _recorded(edit):
+    """Remembers a successful Advanced edit, which returns its description."""
+    @functools.wraps(edit)
+    def wrapper(*args):
+        text = edit(*args)
+        _state["history"].append((edit, args, text))
+    return wrapper
 
 
 def _hex_preview(data: bytes, limit: int = 4096) -> str:
@@ -122,293 +78,257 @@ def _hex_preview(data: bytes, limit: int = 4096) -> str:
     return "\n".join(lines)
 
 
-def _roots(bit: int) -> list[Obj]:
-    hxs = _state["hxs"][bit]
-    return list(hxs.roots or ([hxs.obj] if hxs.obj is not None else []))
+def set_catalog(text: str) -> None:
+    _catalog.clear()
+    _catalog.update(json.loads(text))
 
 
-def _walk(bit: int, path: list):
-    """Resolves `path` against the chunk's root list.
-
-    Returns (container, key, value, ancestor_ids, labels). `container[key]`
-    is `value`; `container` is None only when `path` is empty (`value` is
-    then the synthetic list of root objects).
-    """
-    value: Any = _roots(bit)
-    container = None
-    key = None
-    ancestors: set[int] = set()
-    labels: list[str] = []
-
-    for elem in path:
-        if isinstance(value, (Obj, dict, list)):
-            ancestors.add(id(value))
-
-        if isinstance(value, Obj):
-            container = value.fields
-            key = elem
-            labels.append(str(elem))
-        elif isinstance(value, dict):
-            items = list(value.items())
-            real_key, _ = items[elem]
-            container = value
-            key = real_key
-            labels.append(repr(real_key))
-        else:  # list, including the synthetic root list
-            container = value
-            key = elem
-            if not labels and isinstance(value[elem], Obj) and value[elem].schema.classdef:
-                labels.append(value[elem].schema.classdef.name.value)
-            else:
-                labels.append(f"[{elem}]")
-
-        value = container[key]
-
-    return container, key, value, ancestors, labels
+def _require_readable(state: dict[str, Any]) -> None:
+    """The screens rewrite whole chunks, which needs every one of them fully parsed."""
+    for bit, error in state["errors"].items():
+        raise ValueError(f"{SAVE_CONTENT_MAP[bit]} could not be read: {error}")
+    for bit, hxs in state["hxs"].items():
+        if hxs.object_parse_error is not None:
+            raise ValueError(f"{SAVE_CONTENT_MAP[bit]} could not be read completely: {hxs.object_parse_error}")
 
 
-def _path_str(labels: list[str]) -> str:
-    if not labels:
-        return ""
-    out = labels[0]
-    for lbl in labels[1:]:
-        out += lbl if lbl.startswith("[") else f".{lbl}"
-    return out
+def _friendly(state: dict[str, Any]) -> dict[str, Any]:
+    """The model the screens edit, or why this save cannot be shown in them."""
+    try:
+        _require_readable(state)
+        mask = state["chunks"].get(8)
+        return {
+            "model": model.extract(state["hxs"], _catalog),
+            "info": model.describe(state["hxs"], _catalog, struct.unpack("<I", mask)[0] if mask else None),
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def current_model() -> str:
+    return json.dumps(_friendly(_state))
+
+
+def read_other(purpose: str, data: bytes) -> str:
+    """Opens a second save to take something from."""
+    raw = bytes(data)
+    result = _friendly(_open(raw))
+    if "error" not in result:
+        _others[purpose] = raw
+    return json.dumps(result)
 
 
 def load(data: bytes) -> str:
+    global _state
     raw = bytes(data)
-    header, chunks = parse_save_bytes(raw)
+    state = _open(raw)
     is_valid, stored, calculated = verify_save_checksum_bytes(raw)
-
-    _state["raw"] = raw
-    _state["header"] = header
-    _state["chunks"] = chunks
-    _state["hxs"] = {}
-    _state["dlc_unknown_bits"] = {}
-    _state["header_edit"] = None
-
-    chunk_infos = []
-    for bit in sorted(chunks):
-        name = SAVE_CONTENT_MAP[bit]
-        info: dict[str, Any] = {"bit": bit, "name": name, "size": len(chunks[bit])}
-        if bit in HXBIT_CHUNK_BITS:
-            try:
-                hxs = HXSFile.from_bytes(chunks[bit], shims="deadcells")
-                _state["hxs"][bit] = hxs
-                info["type"] = "hxbit"
-                info["root_count"] = len(_roots(bit))
-                if hxs.object_parse_error is not None:
-                    info["parse_error"] = str(hxs.object_parse_error)
-            except Exception as e:
-                info["type"] = "hxbit_error"
-                info["error"] = str(e)
-        elif bit == 3:
-            info["type"] = "date"
-            timestamp = struct.unpack('<d', chunks[bit])[0]
-            info["value"] = datetime.datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
-        elif bit == 7:
-            info["type"] = "version"
-            info["value"] = struct.unpack('<f', chunks[bit])[0]
-        elif bit == 8:
-            info["type"] = "dlc"
-            mask = struct.unpack('<I', chunks[bit])[0]
-            known = sum(1 << b for b in DLC_MAP)
-            _state["dlc_unknown_bits"][bit] = mask & ~known
-            info["mask"] = mask
-            info["owned"] = {str(b): bool((mask >> b) & 1) for b in DLC_MAP}
-        else:
-            info["type"] = "hex"
-            info["preview"] = _hex_preview(chunks[bit])
-
-        chunk_infos.append(info)
+    _state = state
+    _others.clear()
+    header, chunks = state["header"], state["chunks"]
 
     return json.dumps({
+        **_file_info(state),
         "checksum_ok": is_valid,
         "stored_checksum": stored.hex(),
         "calculated_checksum": calculated.hex(),
+        "friendly": _friendly(state),
+    })
+
+
+def _file_info(state: dict[str, Any]) -> dict[str, Any]:
+    """The header and the chunks, with the values Advanced edits have given them."""
+    header, chunks = state["header"], state["chunks"]
+    edited = state["header_edit"] or {}
+    flags = edited.get("feature_flags") or {bit: bool(header["flags"] >> bit & 1) for bit in FEATURE_FLAG_MAP}
+    chunk_infos = []
+    for bit in sorted(chunks):
+        info: dict[str, Any] = {"bit": bit, "name": SAVE_CONTENT_MAP[bit]}
+        if bit in HXBIT_CHUNK_BITS:
+            info["type"] = "hxbit"
+            if bit in state["errors"]:
+                info["error"] = state["errors"][bit]
+            elif state["hxs"][bit].object_parse_error is not None:
+                info["error"] = str(state["hxs"][bit].object_parse_error)
+        elif bit == 3:
+            info["type"] = "date"
+            timestamp = struct.unpack("<d", chunks[bit])[0]
+            info["value"] = datetime.datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+        elif bit == 7:
+            info["type"] = "version"
+            info["value"] = f"{struct.unpack('<f', chunks[bit])[0]:g}"
+        elif bit == 8:
+            info["type"] = "dlc"
+            mask = struct.unpack("<I", chunks[bit])[0]
+            info["owned"] = {str(b): bool(mask >> b & 1) for b in DLC_MAP}
+        chunk_infos.append(info)
+    return {
         "header": {
-            "version": header["version"],
-            "git_hash": header["git_hash"].hex(),
-            "build_date": header["build_date"],
-            "feature_flags": {
-                str(bit): bool((header["flags"] >> bit) & 1)
-                for bit in FEATURE_FLAG_MAP
-            },
+            "version": edited.get("version", header["version"]),
+            "git_hash": edited.get("git_hash", header["git_hash"]).hex(),
+            "build_date": edited.get("build_date", header["build_date"]),
+            "feature_flags": {str(bit): flags[bit] for bit in FEATURE_FLAG_MAP},
         },
         "feature_flag_names": {str(bit): name for bit, name in FEATURE_FLAG_MAP.items()},
         "dlc_names": {str(bit): name for bit, name in DLC_MAP.items()},
         "chunks": chunk_infos,
-    })
-
-
-def tree_children(bit: int, path_json: str, offset: int = 0) -> str:
-    path = json.loads(path_json)
-    _, _, value, ancestors, _ = _walk(bit, path)
-    if isinstance(value, (Obj, dict, list)):
-        ancestors = ancestors | {id(value)}
-
-    items = _iter_children(value)
-    if not path:
-        # `value` is the synthetic list of root objects: label each by its
-        # class name (as hxbit.gui does) instead of "[i]".
-        items = [
-            (root.schema.classdef.name.value if root.schema.classdef else label, elem, root)
-            for label, elem, root in items
-        ]
-    total = len(items)
-    chunk = items[offset:offset + _TREE_PAGE_SIZE]
-
-    children = []
-    for label, elem, child in chunk:
-        is_container = isinstance(child, (Obj, dict, list))
-        is_cycle = is_container and id(child) in ancestors
-        children.append({
-            "path": path + [elem],
-            "label": label,
-            "kind": _value_kind(child),
-            "summary": "<circular reference>" if is_cycle else _value_summary(child),
-            "expandable": (not is_cycle) and _is_expandable(child),
-            "is_cycle": is_cycle,
-        })
-
-    next_offset = offset + len(chunk)
-    return json.dumps({
-        "children": children,
-        "total": total,
-        "next_offset": next_offset if next_offset < total else None,
-    })
-
-
-def tree_node(bit: int, path_json: str) -> str:
-    path = json.loads(path_json)
-    container, _, value, ancestors, labels = _walk(bit, path)
-    is_cycle = isinstance(value, (Obj, dict, list)) and id(value) in ancestors
-
-    result: dict[str, Any] = {
-        "path_str": _path_str(labels),
-        "kind": _value_kind(value),
-        "summary": _value_summary(value),
-        "is_cycle": is_cycle,
-        "editable": False,
     }
 
-    if is_cycle:
-        return json.dumps(result)
 
-    if isinstance(value, Obj):
-        detail = value.pprint()
-        if len(detail) > 200_000:
-            detail = detail[:200_000] + "\n… (truncated; expand the tree to inspect nested values)"
-        result["detail"] = detail
-    elif isinstance(value, (dict, list)):
-        result["detail"] = reprlib.Repr(maxlevel=3, maxdict=20, maxlist=20, maxstring=120, maxother=120).repr(value)
-    else:
-        result["editable"] = container is not None
-        result["scalar_type"] = _scalar_type_name(value)
-        result["value"] = "" if value is None else _format_scalar(value)
-
-    return json.dumps(result)
+def file_info() -> str:
+    return json.dumps(_file_info(_state))
 
 
-def set_value(bit: int, path_json: str, type_name: str, raw_value: str) -> str:
+def _paths(bit: int) -> dict[int, list]:
+    if bit not in _state["paths"]:
+        _state["paths"][bit] = browse.index(_state["hxs"][bit])
+    return _state["paths"][bit]
+
+
+def view(bit: int, path_json: str, offset: int = 0, only_json: str = "null") -> str:
+    return json.dumps(browse.view(_state["hxs"][bit], _paths(bit), json.loads(path_json), offset, _state["originals"],
+                                  json.loads(only_json)))
+
+
+def search(bit: int, query: str, terms_json: str) -> str:
+    return json.dumps(browse.search(_state["hxs"][bit], _paths(bit), query, json.loads(terms_json)))
+
+
+def _describe(bit: int, path: list) -> str:
+    return f"{SAVE_CONTENT_MAP[bit]}: " + ".".join(step["label"] for step in browse.trail(_state["hxs"][bit], path))
+
+
+def _shown(value: Any) -> str:
+    if isinstance(value, dict) and "__enum__" in value:
+        return " ".join([value["name"], *map(str, value["args"])])
+    if isinstance(value, str) and value.startswith("Enum<"):
+        return value[value.index(">") + 1:].strip("()")
+    text = json.dumps(value)
+    return text if len(text) <= 60 else text[:60] + "…"
+
+
+@_recorded
+def set_value(bit: int, path_json: str, value_json: str) -> str:
+    hxs = _state["hxs"][bit]
     path = json.loads(path_json)
-    container, key, _, _, _ = _walk(bit, path)
-    if container is None:
-        raise ValueError("This node is not editable.")
-
-    new_value = _parse_scalar(type_name, raw_value)
-    container[key] = new_value
-
-    return tree_node(bit, path_json)
-
-
-def _reachable_around(bit: int, element: Any) -> set[int]:
-    """ids of every container reachable from the chunk's roots without going through `element`."""
-    seen: set[int] = set()
-    stack: list[Any] = _roots(bit)
-    while stack:
-        value = stack.pop()
-        if value is element or id(value) in seen or not isinstance(value, (Obj, dict, list)):
-            continue
-        seen.add(id(value))
-        if isinstance(value, Obj):
-            stack.extend(value.fields.values())
-        elif isinstance(value, dict):
-            stack.extend(value.values())
-        else:
-            stack.extend(value)
-    return seen
+    container, key, before, ptype = browse.resolve(hxs, path)[-1]
+    if ptype is None:
+        raise ValueError("This value cannot be edited.")
+    value = browse.coerce(hxs, ptype, json.loads(value_json))
+    _state["originals"].setdefault((id(container), key), before)
+    target = container.fields if isinstance(container, Obj) else container
+    target[key] = value
+    return f"{_describe(bit, path)}: {_shown(before)} to {_shown(value)}"
 
 
-def _clone(value: Any, shared: set[int], memo: dict[int, Any]) -> Any:
-    """Copies a value from the object graph, sharing schema/context.
+def revert_value(bit: int, path_json: str) -> None:
+    """Puts a value back to what the file holds."""
+    history = _state["history"]
 
-    Objects are identity-keyed when serialised, so each copy must be a
-    distinct Obj; `memo` preserves sharing/cycles inside the copied subtree.
-    Anything in `shared` is referenced, not copied: following it would clone
-    the level, the hero and so on along with the element that points at them.
-    """
-    if id(value) in shared:
-        return value
-    if id(value) in memo:
-        return memo[id(value)]
-    if isinstance(value, Obj):
-        new = Obj(value.schema, value.context)
-        memo[id(value)] = new
-        new.fields = {k: _clone(v, shared, memo) for k, v in value.fields.items()}
-        return new
-    if isinstance(value, list):
-        new_list: list = []
-        memo[id(value)] = new_list
-        new_list.extend(_clone(v, shared, memo) for v in value)
-        return new_list
-    if isinstance(value, dict):
-        new_dict: dict = {}
-        memo[id(value)] = new_dict
-        for k, v in value.items():
-            new_dict[k] = _clone(v, shared, memo)
-        return new_dict
-    return value
+    def set_it(entry: tuple) -> bool:
+        return entry[0] is set_value.__wrapped__ and entry[1][:2] == (bit, path_json)
+
+    # Taking back the latest edits leaves no trace of them; an older one is undone by a further edit.
+    kept = len(history)
+    while kept and set_it(history[kept - 1]):
+        kept -= 1
+    if kept < len(history):
+        _replay(history[:kept])
+    else:
+        _write_original(bit, path_json)
 
 
-def _duplicate(bit: int, element: Any) -> Any:
-    """A copy of a list element and of whatever is referenced only through it."""
-    return _clone(element, _reachable_around(bit, element), {})
+@_recorded
+def _write_original(bit: int, path_json: str) -> str:
+    hxs = _state["hxs"][bit]
+    path = json.loads(path_json)
+    container, key, current, _ = browse.resolve(hxs, path)[-1]
+    before = _state["originals"].pop((id(container), key))
+    target = container.fields if isinstance(container, Obj) else container
+    target[key] = before
+    return f"{_describe(bit, path)}: {_shown(current)} back to {_shown(before)}"
 
 
-def _target_list(bit: int, path: list):
+def _collection(bit: int, path: list) -> tuple[Any, Any, Any, Any]:
+    """The list or map at `path`, with its container, key and declared type."""
     if not path:
         raise ValueError("The root list cannot be modified.")
-    _, _, value, _, _ = _walk(bit, path)
-    if not isinstance(value, list):
-        raise ValueError("This node is not a list.")
-    return value
+    container, key, value, ptype = browse.resolve(_state["hxs"][bit], path)[-1]
+    if ptype is None or browse.type_name(ptype) not in ("list", "map"):
+        raise ValueError("This is not a list.")
+    return container, key, value, ptype
 
 
-def list_duplicate(bit: int, path_json: str, index: int) -> str:
-    """Inserts a copy of list[index] right after it. Returns the new index."""
-    lst = _target_list(bit, json.loads(path_json))
-    if not 0 <= index < len(lst):
-        raise ValueError("Index out of range.")
-    lst.insert(index + 1, _duplicate(bit, lst[index]))
-    return json.dumps(index + 1)
+@_recorded
+def add_item(bit: int, path_json: str, key_json: str) -> str:
+    """Appends to a list (a copy of the last element, or a blank value) or adds a map entry."""
+    hxs = _state["hxs"][bit]
+    path = json.loads(path_json)
+    container, key, value, ptype = _collection(bit, path)
+    target = container.fields if isinstance(container, Obj) else container
+    if value is None:
+        value = target[key] = [] if browse.type_name(ptype) == "list" else {}
+    definition = browse.unwrap(ptype)[0].defn
+    if isinstance(value, list):
+        element_type = definition.type
+        last = value[-1] if value else None
+        value.append(browse.duplicate_of(hxs, last) if value else browse.default(hxs, element_type))
+        added = len(value) - 1
+    else:
+        added = browse.coerce(hxs, definition.key_type, json.loads(key_json))
+        if added in value:
+            raise ValueError("That key is already in the map.")
+        last = next(reversed(value.values()), None)
+        value[added] = browse.duplicate_of(hxs, last) if isinstance(last, (Obj, dict, list)) else browse.default(hxs, definition.value_type)
+    _state["paths"].pop(bit, None)
+    return f"{_describe(bit, path)}: added {added}"
 
 
-def list_append(bit: int, path_json: str) -> str:
-    """Appends a copy of the last element. Returns the new index."""
-    lst = _target_list(bit, json.loads(path_json))
-    if not lst:
-        raise ValueError("Cannot add to an empty list: there is no element to copy.")
-    lst.append(_duplicate(bit, lst[-1]))
-    return json.dumps(len(lst) - 1)
+@_recorded
+def duplicate_item(bit: int, path_json: str, position: int) -> str:
+    path = json.loads(path_json)
+    _, _, value, _ = _collection(bit, path)
+    if not isinstance(value, list) or not 0 <= position < len(value):
+        raise ValueError("There is no such element to copy.")
+    value.insert(position + 1, browse.duplicate_of(_state["hxs"][bit], value[position]))
+    _state["paths"].pop(bit, None)
+    return f"{_describe(bit, path)}: duplicated element {position}"
 
 
-def list_remove(bit: int, path_json: str, index: int) -> None:
-    lst = _target_list(bit, json.loads(path_json))
-    if not 0 <= index < len(lst):
-        raise ValueError("Index out of range.")
-    del lst[index]
+@_recorded
+def remove_item(bit: int, path_json: str, position: int) -> str:
+    path = json.loads(path_json)
+    _, _, value, _ = _collection(bit, path)
+    if value is None or not 0 <= position < len(value):
+        raise ValueError("There is no such element.")
+    if isinstance(value, dict):
+        name = list(value)[position]
+        del value[name]
+    else:
+        name = position
+        del value[position]
+    _state["paths"].pop(bit, None)
+    return f"{_describe(bit, path)}: removed {name}"
+
+
+def history() -> str:
+    return json.dumps([text for _, _, text in _state["history"]])
+
+
+def undo_edit(everything: bool = False) -> None:
+    """Takes back the last Advanced edit, or all of them."""
+    _replay([] if everything else _state["history"][:-1])
+
+
+def _replay(kept: list) -> None:
+    """Reopens the file and applies just these edits."""
+    global _state
+    fresh = _open(_state["raw"])
+    _state = fresh
+    for edit, args, _ in kept:
+        edit(*args)
+    # Replaying does not record: the log stays the one just replayed.
+    _state["history"] = kept
 
 
 def schemas_text(bit: int) -> str:
@@ -416,7 +336,8 @@ def schemas_text(bit: int) -> str:
     return hxs.pprint_classdefs() + "\n\n" + hxs.pprint_schemas()
 
 
-def set_header(version: str, git_hash_hex: str, build_date: str, feature_flags_json: str) -> None:
+@_recorded
+def set_header(version: str, git_hash_hex: str, build_date: str, feature_flags_json: str) -> str:
     git_hash = bytes.fromhex(git_hash_hex.strip())
     if len(git_hash) != 20:
         raise ValueError("Git hash must be exactly 20 bytes (40 hex characters).")
@@ -427,33 +348,36 @@ def set_header(version: str, git_hash_hex: str, build_date: str, feature_flags_j
         "build_date": build_date.strip(),
         "feature_flags": {int(bit): bool(enabled) for bit, enabled in feature_flags.items()},
     }
+    return "Header changed"
 
 
-def set_date(bit: int, date_str: str) -> None:
+@_recorded
+def set_date(bit: int, date_str: str) -> str:
     parsed = datetime.datetime.strptime(date_str.strip(), '%Y-%m-%d %H:%M:%S')
     _state["chunks"][bit] = struct.pack('<d', parsed.timestamp())
+    return f"Save date: {date_str.strip()}"
 
 
-def set_version(bit: int, value: str) -> None:
+@_recorded
+def set_version(bit: int, value: str) -> str:
     _state["chunks"][bit] = struct.pack('<f', float(value))
+    return f"Game version: {value.strip()}"
 
 
-def set_dlc(bit: int, owned_json: str) -> None:
+@_recorded
+def set_dlc(bit: int, owned_json: str) -> str:
     owned = json.loads(owned_json)
     mask = _state["dlc_unknown_bits"].get(bit, 0)
     for dlc_bit, is_owned in owned.items():
         if is_owned:
             mask |= 1 << int(dlc_bit)
     _state["chunks"][bit] = struct.pack('<I', mask)
+    return "Owned DLC changed"
 
 
-def serialise() -> bytes:
-    chunks = dict(_state["chunks"])
-    for bit, hxs in _state["hxs"].items():
-        chunks[bit] = hxs.serialise()
-
-    base_header = _state["header"]
-    header_edit = _state["header_edit"] or {}
+def _pack(state: dict[str, Any], chunks: dict[int, bytes]) -> bytes:
+    base_header = state["header"]
+    header_edit = state["header_edit"] or {}
 
     known = sum(1 << b for b in SAVE_CONTENT_MAP) | sum(1 << b for b in FEATURE_FLAG_MAP)
     flags = base_header["flags"] & ~known
@@ -474,3 +398,36 @@ def serialise() -> bytes:
     build_date = header_edit.get("build_date", base_header["build_date"])
 
     return build_save_bytes(version, git_hash, build_date, flags, chunks)
+
+
+def serialise(edits_json: str = "{}", options_json: str = "{}") -> bytes:
+    """The edited save. Starts from the file as loaded, so undone edits leave no trace."""
+    global _state
+    live = _state
+    edits = json.loads(edits_json)
+    options = json.loads(options_json)
+    _state = _open(live["raw"])
+    try:
+        for edit, args, _ in live["history"]:
+            edit(*args)
+        files, chunks = _state["hxs"], _state["chunks"]
+        restore = options.get("restoreRun")
+        if edits or restore or options.get("convert"):
+            _require_readable(_state)
+        if edits:
+            model.apply(files, chunks, _catalog, edits)
+        if restore:
+            other = _open(_others["backup"])
+            _require_readable(other)
+            model.restore_run(files, chunks, other["hxs"], other["chunks"])
+        for bit, hxs in files.items():
+            chunks[bit] = hxs.serialise()
+        if not options.get("convert"):
+            return _pack(_state, chunks)
+        # Permanent progress moves into the other platform's save; its run cannot come along.
+        target = _open(_others["convert"])
+        converted = {bit: chunk for bit, chunk in target["chunks"].items() if bit not in model.RUN_CHUNKS}
+        converted[model.USER] = model.user_chunk(files)
+        return _pack(target, converted)
+    finally:
+        _state = live

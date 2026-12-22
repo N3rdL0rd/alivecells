@@ -45,6 +45,24 @@ savetool.py edit <save_file>                                    Open a GUI edito
 savetool.py convert <input_file> <shell_file> <output_file>    Convert a save file from one format/platform to another.
 ```
 
+### Web savetool
+
+A [web version of savetool](https://n3rdl0rd.github.io/alivecells/savetool/web). It edits the collection, upgrades, runes and boss cells, the current run and its loadout, story flags and statistics. It can also restart or abandon a run, merge saves, restore from a backup, move a save to another slot or platform, and edit the raw object tree.
+
+Downloading gives the edited save and a `.bak` copy of the original. Close Dead Cells and turn off Steam Cloud before replacing the file. Unlocks and runes can award Steam achievements.
+
+To run it locally, serve [`savetool/web`](savetool/web) over HTTP:
+
+```plaintext
+python -m http.server --directory savetool/web
+```
+
+Item names, descriptions and icons in `savetool/web/data` come from the game. To regenerate them after a game update, run from the `savetool` directory:
+
+```plaintext
+uv run --extra gamedata python gamedata.py [--pak <path to res.pak>]
+```
+
 ### stamptool
 
 A small [standalone web app](https://n3rdl0rd.github.io/alivecells/stamptool) for calculating the "stamp" values used to authenticate `.pak` files past v35 - the same values you can pass to `PAKTool collapsev1 --stamp`. Open it directly in a browser.
