@@ -19,7 +19,11 @@ import toml
 import datetime
 
 # --- Constants and Maps ---
-MAGIC_NUMBER = 0x11CEADDE # DE AD CE 11
+MAGIC_NUMBERS = {
+    "pc": 0x11CEADDE,  # DE AD CE 11
+    "mobile": 0x20DEAD19,  # 19 AD DE 20
+}
+PLATFORMS = {magic: platform for platform, magic in MAGIC_NUMBERS.items()}
 CHECKSUM_OFFSET = 5
 CHECKSUM_SIZE = 20
 HEADER_FORMAT = "<I B 20s 20s 10s I"
@@ -51,8 +55,9 @@ def parse_save_bytes(save_data: bytes):
     magic, version, stored_checksum, git_hash, build_date_bytes, flags_int = struct.unpack(
         HEADER_FORMAT, save_data[:HEADER_SIZE]
     )
-    if magic != MAGIC_NUMBER:
-        raise ValueError(f"Bad magic number {magic:#010x} (expected {MAGIC_NUMBER:#010x}).")
+    platform = PLATFORMS.get(magic)
+    if platform is None:
+        raise ValueError(f"Not a Dead Cells save (magic number {magic:#010x}).")
     payload = zlib.decompress(save_data[HEADER_SIZE:])
     reader = io.BytesIO(payload)
     chunks = {}
@@ -61,6 +66,7 @@ def parse_save_bytes(save_data: bytes):
             chunk_len = struct.unpack('<I', reader.read(4))[0]
             chunks[bit] = reader.read(chunk_len)
     header = {
+        'platform': platform,
         'version': version,
         'git_hash': git_hash,
         'build_date': build_date_bytes.decode('utf-8').strip(),
@@ -70,7 +76,7 @@ def parse_save_bytes(save_data: bytes):
     return header, chunks
 
 
-def build_save_bytes(version: int, git_hash: bytes, build_date: str, flags_int: int,
+def build_save_bytes(platform: str, version: int, git_hash: bytes, build_date: str, flags_int: int,
                      chunks: dict) -> bytes:
     payload = io.BytesIO()
     for bit in sorted(chunks):
@@ -78,7 +84,7 @@ def build_save_bytes(version: int, git_hash: bytes, build_date: str, flags_int: 
         payload.write(chunks[bit])
     compressed = zlib.compress(payload.getvalue(), level=9)
     header = struct.pack(
-        HEADER_FORMAT, MAGIC_NUMBER, version, b'\x00' * CHECKSUM_SIZE,
+        HEADER_FORMAT, MAGIC_NUMBERS[platform], version, b'\x00' * CHECKSUM_SIZE,
         git_hash, build_date.encode('utf-8'), flags_int,
     )
     final = bytearray(header + compressed)
@@ -164,6 +170,7 @@ def handle_info(args: argparse.Namespace):
     print("\n[ Header Information ]")
     print(f"  - Checksum Status:   {status}")
     print(f"  - Magic Number:      {magic:#010x}")
+    print(f"  - Platform:          {PLATFORMS.get(magic, 'unknown')}")
     print(f"  - Format Version:    {version}")
     print(f"  - Git Commit Hash:   {git_hash.hex()}")
     print(f"  - Build Date:        {build_date_bytes.decode('utf-8').strip()}")
@@ -244,7 +251,10 @@ def handle_extract(args: argparse.Namespace):
         sys.exit(1)
 
     # 1. Parse header and decompress payload
-    _, version, _, git_hash, build_date_bytes, flags_int = struct.unpack(HEADER_FORMAT, save_data[:HEADER_SIZE])
+    magic, version, _, git_hash, build_date_bytes, flags_int = struct.unpack(HEADER_FORMAT, save_data[:HEADER_SIZE])
+    if magic not in PLATFORMS:
+        print(f"[!] Error: Not a Dead Cells save (magic number {magic:#010x}).", file=sys.stderr)
+        sys.exit(1)
     print(f"[*] Found flags: {flags_int:#010x}")
     decompressed_payload = zlib.decompress(save_data[HEADER_SIZE:])
     print(f"[+] Payload decompressed successfully ({len(decompressed_payload)} bytes).")
@@ -273,6 +283,7 @@ def handle_extract(args: argparse.Namespace):
 
     metadata = {
         'header': {
+            'platform': PLATFORMS[magic],
             'version': version,
             'git_hash_hex': git_hash.hex(),
             'build_date': build_date_bytes.decode('utf-8').strip(),
@@ -341,7 +352,7 @@ def handle_repack(args: argparse.Namespace):
     # 3. Compress, build header, calculate checksum
     new_compressed_payload = zlib.compress(new_decompressed_payload, level=9)
     header_data = struct.pack(
-        HEADER_FORMAT, MAGIC_NUMBER, header_meta['version'],
+        HEADER_FORMAT, MAGIC_NUMBERS[header_meta.get('platform', 'pc')], header_meta['version'],
         b'\x00' * 20, bytes.fromhex(header_meta['git_hash_hex']),
         header_meta['build_date'].encode('utf-8'), flags_int
     )
@@ -720,7 +731,7 @@ def handle_edit(args: argparse.Namespace):
             if len(git_hash) != 20:
                 raise ValueError("Git hash must be exactly 20 bytes (40 hex characters).")
             return build_save_bytes(
-                int(self.version_var.get()), git_hash,
+                self.header['platform'], int(self.version_var.get()), git_hash,
                 self.build_date_var.get().strip(), flags, chunks,
             )
 

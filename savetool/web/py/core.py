@@ -3,7 +3,11 @@ import io
 import struct
 import zlib
 
-MAGIC_NUMBER = 0x11CEADDE  # DE AD CE 11
+MAGIC_NUMBERS = {
+    "pc": 0x11CEADDE,  # DE AD CE 11
+    "mobile": 0x20DEAD19,  # 19 AD DE 20
+}
+PLATFORMS = {magic: platform for platform, magic in MAGIC_NUMBERS.items()}
 CHECKSUM_OFFSET = 5
 CHECKSUM_SIZE = 20
 HEADER_FORMAT = "<I B 20s 20s 10s I"
@@ -35,8 +39,9 @@ def parse_save_bytes(save_data: bytes):
     magic, version, stored_checksum, git_hash, build_date_bytes, flags_int = struct.unpack(
         HEADER_FORMAT, save_data[:HEADER_SIZE]
     )
-    if magic != MAGIC_NUMBER:
-        raise ValueError(f"Bad magic number {magic:#010x} (expected {MAGIC_NUMBER:#010x}).")
+    platform = PLATFORMS.get(magic)
+    if platform is None:
+        raise ValueError(f"Not a Dead Cells save (magic number {magic:#010x}).")
     try:
         payload = zlib.decompress(save_data[HEADER_SIZE:])
     except zlib.error as error:
@@ -48,6 +53,7 @@ def parse_save_bytes(save_data: bytes):
             chunk_len = struct.unpack('<I', reader.read(4))[0]
             chunks[bit] = reader.read(chunk_len)
     header = {
+        'platform': platform,
         'version': version,
         'git_hash': git_hash,
         'build_date': build_date_bytes.decode('utf-8').strip(),
@@ -57,7 +63,7 @@ def parse_save_bytes(save_data: bytes):
     return header, chunks
 
 
-def build_save_bytes(version: int, git_hash: bytes, build_date: str, flags_int: int,
+def build_save_bytes(platform: str, version: int, git_hash: bytes, build_date: str, flags_int: int,
                       chunks: dict) -> bytes:
     payload = io.BytesIO()
     for bit in sorted(chunks):
@@ -65,7 +71,7 @@ def build_save_bytes(version: int, git_hash: bytes, build_date: str, flags_int: 
         payload.write(chunks[bit])
     compressed = zlib.compress(payload.getvalue(), level=9)
     header = struct.pack(
-        HEADER_FORMAT, MAGIC_NUMBER, version, b'\x00' * CHECKSUM_SIZE,
+        HEADER_FORMAT, MAGIC_NUMBERS[platform], version, b'\x00' * CHECKSUM_SIZE,
         git_hash, build_date.encode('utf-8'), flags_int,
     )
     final = bytearray(header + compressed)

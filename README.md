@@ -34,7 +34,7 @@ For most modding purposes, `expand` followed by `collapsev1` is what you want - 
 
 ### savetool
 
-Verifies, inspects, extracts, repacks, and converts Dead Cells save files (`user_0.dat` and similar). Run from the [`savetool`](savetool) directory.
+Verifies, inspects, extracts, repacks, and converts Dead Cells PC and mobile save files (`user_0.dat` and similar). Run from the [`savetool`](savetool) directory.
 
 ```plaintext
 savetool.py verify <save_file>                                Verify the checksum of a save file.
@@ -47,7 +47,7 @@ savetool.py convert <input_file> <shell_file> <output_file>    Convert a save fi
 
 ### Web savetool
 
-A [web version of savetool](https://n3rdl0rd.github.io/alivecells/savetool/web). It edits the collection, upgrades, runes and boss cells, the current run and its loadout, story flags and statistics. It can also restart or abandon a run, merge saves, restore from a backup, move a save to another slot or platform, and edit the raw object tree.
+A [web version of savetool](https://n3rdl0rd.github.io/alivecells/savetool/web). It edits the collection, upgrades, runes and boss cells, the current run and its loadout, story flags and statistics. It can also restart or abandon a run, merge saves, restore from a backup, move a save to another slot or platform, and edit the raw object tree. PC and mobile saves are both supported; a run in progress cannot be moved between them.
 
 Downloading gives the edited save and a `.bak` copy of the original. Close Dead Cells and turn off Steam Cloud before replacing the file. Unlocks and runes can award Steam achievements.
 

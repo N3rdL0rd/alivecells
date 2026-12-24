@@ -97,9 +97,10 @@ def _friendly(state: dict[str, Any]) -> dict[str, Any]:
     try:
         _require_readable(state)
         mask = state["chunks"].get(8)
+        info = model.describe(state["hxs"], _catalog, struct.unpack("<I", mask)[0] if mask else None)
         return {
             "model": model.extract(state["hxs"], _catalog),
-            "info": model.describe(state["hxs"], _catalog, struct.unpack("<I", mask)[0] if mask else None),
+            "info": {**info, "platform": state["header"]["platform"]},
         }
     except Exception as e:
         return {"error": str(e)}
@@ -397,7 +398,7 @@ def _pack(state: dict[str, Any], chunks: dict[int, bytes]) -> bytes:
     git_hash = header_edit.get("git_hash", base_header["git_hash"])
     build_date = header_edit.get("build_date", base_header["build_date"])
 
-    return build_save_bytes(version, git_hash, build_date, flags, chunks)
+    return build_save_bytes(base_header["platform"], version, git_hash, build_date, flags, chunks)
 
 
 def serialise(edits_json: str = "{}", options_json: str = "{}") -> bytes:
@@ -419,6 +420,8 @@ def serialise(edits_json: str = "{}", options_json: str = "{}") -> bytes:
         if restore:
             other = _open(_others["backup"])
             _require_readable(other)
+            if other["header"]["platform"] != _state["header"]["platform"]:
+                raise ValueError("A run cannot move between PC and mobile saves.")
             model.restore_run(files, chunks, other["hxs"], other["chunks"])
         for bit, hxs in files.items():
             chunks[bit] = hxs.serialise()

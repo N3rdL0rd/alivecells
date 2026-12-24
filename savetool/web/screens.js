@@ -266,6 +266,9 @@ function exportText() {
 screens.tools = () => {
   const { info } = state;
   const line = (title, detail, control) => row(null, title, detail, control);
+  // Each platform's run data is unreadable by the other.
+  const backupInfo = state.others.backup?.info;
+  const foreignRun = toolChoices.part === "run" && !!backupInfo && backupInfo.platform !== info.platform;
   const file = (purpose, label) => {
     const other = state.others[purpose];
     return `<label class="file-button">${other ? esc(other.name) : label}<input type="file" accept=".dat" data-action="other" data-id="${purpose}" aria-label="${label}"></label>`;
@@ -298,10 +301,10 @@ screens.tools = () => {
     <h3>Transfer</h3>
     ${line("Merge save", "Adds the unlocks from a second save.",
       `${file("merge", "Choose save")}${toggle("apply", "merge", !!state.applied.merge, "Add to changes", !state.others.merge)}`)}
-    ${line("Restore from backup", "Restores one part from an older save.",
+    ${line("Restore from backup", `Restores one part from an older save.${foreignRun ? " A run cannot move between PC and mobile." : ""}`,
       `${file("backup", "Choose backup")}${part}${toggle("apply", "backup",
         toolChoices.part === "run" ? state.restore : !!state.applied[`backup-${toolChoices.part}`], "Add to changes",
-        !state.others.backup || (toolChoices.part === "run" && !state.others.backup.info.run))}`)}
+        !backupInfo || foreignRun || (toolChoices.part === "run" && !backupInfo.run))}`)}
     ${line("Change save slot", "Sets the slot of the downloaded file.",
       picker("slot", "Save slot", slots, state.slot, (value) => { state.slot = value; render(); }))}
     ${line("Convert platform", "Transfers progress into a save from the target platform. The current run is not transferred.",
