@@ -82,8 +82,9 @@ input[type="range"] { accent-color: var(--lavender); background: none; border: 0
 .picker > button { display: flex; align-items: center; flex: 1; min-width: 0; min-height: 36px; text-align: left; }
 .picker > button > span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .picker > button::after { content: "▾"; margin-left: 8px; }
+/* A menu sits in the DOM next to its button, so it states its own text metrics rather than inheriting a row's. */
 .menu { position: fixed; inset: auto; margin: 0; padding: 4px; overflow: hidden; background: var(--mantle);
-  color: var(--text); border: 1px solid var(--surface1); border-radius: 4px; }
+  color: var(--text); border: 1px solid var(--surface1); border-radius: 4px; font-size: 14px; line-height: 1.45; white-space: normal; }
 .menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
 .menu [role="listbox"] { overflow-y: auto; min-height: 0; }
 .menu [role="option"] { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; background: none; border: 1px solid transparent; }
@@ -145,14 +146,16 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 .ob-tree { --name: 360px; --unit: 150px; font-size: 13px; line-height: 24px; white-space: nowrap;
   background: repeating-linear-gradient(to bottom, transparent 0 23px, rgb(205 214 244 / .07) 23px 24px,
     rgb(205 214 244 / .035) 24px 47px, rgb(205 214 244 / .07) 47px 48px); }
-.ob-tree button, .ob-tree input:not([type="checkbox"]) { height: 20px; min-height: 0; padding: 0 4px; line-height: 18px;
-  background: transparent; border-color: transparent; }
-.ob-tree button:hover, .ob-tree input:not([type="checkbox"]):hover, .ob-tree input:not([type="checkbox"]):focus {
+/* The tree's compact controls, not those of a menu opened from it. */
+.ob-tree button:not(:where(.menu *)), .ob-tree input:not([type="checkbox"], :where(.menu *)) { height: 20px; min-height: 0;
+  padding: 0 4px; line-height: 18px; background: transparent; border-color: transparent; }
+.ob-tree button:not(:where(.menu *)):hover, .ob-tree input:not([type="checkbox"], :where(.menu *)):hover,
+.ob-tree input:not([type="checkbox"], :where(.menu *)):focus {
   border-color: var(--surface1); background: var(--crust); }
 .ob-tree input[type="number"] { color: var(--green); -moz-appearance: textfield; appearance: textfield; }
 .ob-tree input::-webkit-inner-spin-button { display: none; }
 .ob-tree input[type="checkbox"] { width: 14px; height: 14px; margin: 0 4px; vertical-align: middle; }
-.ob-tree .gi { --s: 18px; margin-right: 4px; vertical-align: middle; }
+.ob-tree .gi:not(:where(.menu *)) { --s: 18px; margin-right: 4px; vertical-align: middle; }
 .ob-tree .picker { display: inline-flex; width: auto; min-width: 0; }
 /* An enum's constructor keeps its name; what follows it gives way. */
 .ob-tree .picker:has(+ .picker) { flex: none; }
@@ -206,8 +209,8 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 .ob-grid tr:not(.below):hover > td > .tools, .ob-grid tr:not(.below):focus-within > td > .tools { visibility: visible; }
 .ob-tree .hit { background: rgb(249 226 175 / .14); }
 .ob-tree .flash { background: rgb(180 190 254 / .25); }
-.ob-tree .changed > .k, .ob-tree .changed > .cell input, .ob-tree .changed > .cell .picker > button,
-.ob-grid td.changed input, .ob-grid td.changed .picker > button { color: var(--yellow); }
+.ob-tree .changed > .k, .ob-tree .changed > .cell input:not(:where(.menu *)), .ob-tree .changed > .cell .picker > button,
+.ob-grid td.changed input:not(:where(.menu *)), .ob-grid td.changed .picker > button { color: var(--yellow); }
 .ob-tree .changed > .cell input[type="checkbox"], .ob-grid td.changed input[type="checkbox"] { outline: 2px solid var(--yellow); }
 .ob-schemas { overflow: auto; max-height: 60vh; font-size: 12px; }
 
